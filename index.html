@@ -809,6 +809,8 @@ async function copyLastWeek(){
 function initSession(){
   const di=dow();
   const day=programme.days[di];
+
+  // No programme / rest day
   if(!day||day.type==='Repos'||!day.exercises||day.exercises.length===0){
     document.getElementById('sess-type').textContent=day?.type==='Repos'?'REPOS':'AUCUN PROGRAMME';
     document.getElementById('sess-ex-focused').innerHTML=`<div class="empty"><div class="empty-icon">📋</div><div class="empty-title">${day?.type==='Repos'?'Jour de repos':'Configure ton programme'}</div></div>`;
@@ -817,14 +819,120 @@ function initSession(){
     return;
   }
 
-  document.getElementById('sess-type').textContent=day.type.toUpperCase();
+  // Check if a session already exists today
+  const existingSess = sessions.find(s=>s.date===today());
+  if(existingSess){
+    showResumeOrRestartModal(day, existingSess);
+    return;
+  }
+
+  startFreshSession(day);
+}
+
+function showResumeOrRestartModal(day, existingSess){
+  // Build resume/restart choice UI in the session screen
+  const doneCount = existingSess.exercises.reduce((t,e)=>(e.sets||[]).length>0?t+1:t, 0);
+  const totalCount = day.exercises.length;
+
+  document.getElementById('sess-type').textContent = day.type.toUpperCase();
+  document.getElementById('sess-progress').style.width='0%';
+  document.getElementById('sess-ex-label').textContent='Séance en cours';
+  document.getElementById('sess-ex-count').textContent=`${doneCount}/${totalCount} exercices`;
+
+  document.getElementById('sess-ex-focused').innerHTML=`
+    <div style="margin:0 16px;background:var(--s1);border:1px solid var(--border);border-radius:var(--r);padding:28px 24px;text-align:center">
+      <div style="font-size:36px;margin-bottom:12px">🔄</div>
+      <div style="font-family:var(--F);font-size:26px;margin-bottom:8px">SÉANCE EN COURS</div>
+      <div style="color:var(--t2);font-size:13px;margin-bottom:28px">
+        Tu as déjà une séance enregistrée aujourd'hui.<br>
+        <strong style="color:var(--text)">${doneCount} exercice${doneCount!==1?'s':''} loggé${doneCount!==1?'s':''}</strong> sur ${totalCount}.
+      </div>
+      <div style="display:flex;flex-direction:column;gap:10px">
+        <button onclick="resumeSession()" style="background:var(--acc);border:none;color:#000;font-family:var(--F);font-size:20px;letter-spacing:.5px;padding:16px;border-radius:10px;cursor:pointer">
+          CONTINUER LA SÉANCE
+        </button>
+        <button onclick="confirmRestart()" style="background:none;border:1px solid var(--red);color:var(--red);font-family:var(--B);font-size:13px;padding:12px;border-radius:10px;cursor:pointer">
+          Recommencer depuis zéro
+        </button>
+      </div>
+    </div>`;
+  document.getElementById('sess-ex-nav').innerHTML='';
+  document.getElementById('sess-mini-list').innerHTML='';
+}
+
+async function resumeSession(){
+  const di=dow();
+  const day=programme.days[di];
+  const existingSess=sessions.find(s=>s.date===today());
+
+  // Rebuild curSess from existing session, merging with today's programme
   sessStart=Date.now();
   curExIdx=0;
 
   curSess={
     date:today(), dayType:day.type,
+    existingId: existingSess.id, // will delete & re-save on finish
     exercises:day.exercises.map(ex=>{
+      const n=parseInt(ex.sets)||3;
       const last=getLastPerf(ex.name);
+      // Find already-logged sets for this exercise today
+      const loggedEx=existingSess.exercises.find(e=>e.name===ex.name);
+      return {
+        name:ex.name, muscle:ex.muscle||'',
+        restSecs:parseInt(ex.rest)||90,
+        sets:Array(n).fill(null).map((_,si)=>{
+          const logged=loggedEx?.sets?.[si];
+          const prev=getLastPerfBeforeToday(ex.name)?.[si];
+          return {
+            weight: logged?.weight ?? prev?.weight ?? ex.weight ?? '',
+            reps:   logged?.reps  ?? prev?.reps  ?? ex.reps  ?? '',
+            done:   logged ? true : false,
+            isPR:   logged?.is_pr || false,
+            prevWeight: prev?.weight ?? null,
+            prevReps:   prev?.reps   ?? null
+          };
+        })
+      };
+    })
+  };
+
+  // Jump to first incomplete exercise
+  const firstIncomplete=curSess.exercises.findIndex(e=>e.sets.some(s=>!s.done));
+  curExIdx=firstIncomplete>=0?firstIncomplete:0;
+
+  renderSession();
+}
+
+async function confirmRestart(){
+  if(!confirm('Supprimer la séance du jour et recommencer ?')) return;
+  const existing=sessions.find(s=>s.date===today());
+  if(existing){
+    await sb.from('session_sets').delete().eq('session_id',existing.id);
+    await sb.from('sessions').delete().eq('id',existing.id);
+    await loadSessions();
+    buildPRs();
+  }
+  const di=dow();
+  startFreshSession(programme.days[di]);
+}
+
+function getLastPerfBeforeToday(name){
+  for(const s of sessions){
+    if(s.date===today()) continue; // skip today
+    const ex=s.exercises.find(e=>e.name===name);
+    if(ex) return ex.sets;
+  }
+  return null;
+}
+
+function startFreshSession(day){
+  document.getElementById('sess-type').textContent=day.type.toUpperCase();
+  sessStart=Date.now();
+  curExIdx=0;
+  curSess={
+    date:today(), dayType:day.type,
+    exercises:day.exercises.map(ex=>{
+      const last=getLastPerfBeforeToday(ex.name);
       const n=parseInt(ex.sets)||3;
       return {
         name:ex.name, muscle:ex.muscle||'',
@@ -972,6 +1080,12 @@ async function finishSession(){
   stopTimer();
   const duration=Math.round((Date.now()-sessStart)/1000);
   const totalVol=curSess.exercises.reduce((t,ex)=>t+ex.sets.filter(s=>s.done).reduce((s2,s)=>s2+(parseFloat(s.weight)||0)*(parseInt(s.reps)||0),0),0);
+
+  // If resuming: delete old session first
+  if(curSess.existingId){
+    await sb.from('session_sets').delete().eq('session_id',curSess.existingId);
+    await sb.from('sessions').delete().eq('id',curSess.existingId);
+  }
 
   // Save to Supabase
   const {data:sRow,error:sErr}=await sb.from('sessions').insert({
