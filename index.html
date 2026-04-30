@@ -309,6 +309,7 @@ input[type=number]::-webkit-outer-spin-button,input[type=number]::-webkit-inner-
       <div class="week-grid" id="week-grid"></div>
     </div>
     <div id="today-block"></div>
+    <div id="reset-today-block"></div>
     <div class="sec-label">Records personnels</div>
     <div class="card"><div id="pr-list"></div></div>
   </div>
@@ -319,10 +320,7 @@ input[type=number]::-webkit-outer-spin-button,input[type=number]::-webkit-inner-
       <div><div class="hdr-title">Programme</div><div class="hdr-sub">Configure ta semaine</div></div>
       <button class="btn" onclick="saveProgramme()">Sauvegarder</button>
     </div>
-    <button class="copy-week-btn" onclick="copyLastWeek()">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>
-      Copier le programme de la semaine précédente
-    </button>
+    <div id="copy-week-wrap"></div>
     <div class="day-tabs" id="day-tabs"></div>
     <div style="padding:16px" id="day-content"></div>
   </div>
@@ -468,60 +466,101 @@ async function logout(){
 }
 
 // ─────────────────────────────────────────────
-// LOAD DATA FROM SUPABASE
+// LOAD DATA FROM SUPABASE — defensive
 // ─────────────────────────────────────────────
 async function loadAll(){
-  await loadProgramme();
-  await loadSessions();
-  buildPRs();
+  try { await loadProgramme(); } catch(e){ console.warn('loadProgramme:',e); }
+  try { await loadSessions(); } catch(e){ console.warn('loadSessions:',e); sessions=[]; }
+  try { buildPRs(); } catch(e){ console.warn('buildPRs:',e); prs={}; }
 }
 
 async function loadProgramme(){
   const mon = getWeekMon();
-  const {data:rows} = await sb.from('programmes').select('*,exercises(*)').eq('user_id',USER.id).eq('week_start',mon);
+  const {data:rows, error} = await sb.from('programmes').select('*,exercises(*)').eq('user_id',USER.id).eq('week_start',mon);
+  if(error) throw error;
   if(!rows||rows.length===0) return;
-  programme.days = Array(7).fill(null).map((_,i)=>({type:'Repos',exercises:[]}));
+  programme.days = Array(7).fill(null).map((_,i)=>({
+    type:['Push','Pull','Legs','Repos','Upper','Lower','Repos'][i]||'Repos', exercises:[]
+  }));
   rows.forEach(row=>{
-    programme.days[row.day_index]={
-      type:row.day_type,
-      prog_id:row.id,
-      exercises:(row.exercises||[]).sort((a,b)=>a.order_index-b.order_index).map(e=>({
-        id:e.id, name:e.name, muscle:e.muscle_group,
-        sets:e.sets, reps:e.reps, weight:e.target_weight, rest:e.rest_seconds||90
-      }))
-    };
+    try {
+      programme.days[row.day_index]={
+        type:row.day_type||'Repos', prog_id:row.id,
+        exercises:(row.exercises||[])
+          .sort((a,b)=>(a.order_index||0)-(b.order_index||0))
+          .map(e=>({
+            id:e.id, name:e.name||'', muscle:e.muscle_group||'',
+            sets:e.sets||3, reps:e.reps||8,
+            weight:e.target_weight??'', rest:e.rest_seconds||90
+          }))
+      };
+    } catch(e){ console.warn('programme row parse:',e); }
   });
 }
 
 async function loadSessions(){
-  const {data:rows} = await sb.from('sessions').select('*,session_sets(*)').eq('user_id',USER.id).order('date',{ascending:false}).limit(200);
-  sessions = (rows||[]).map(s=>({
-    id:s.id, date:s.date, dayType:s.day_type,
-    totalVolume:s.total_volume, duration:s.duration_seconds,
-    exercises: groupSets(s.session_sets||[])
-  }));
+  const {data:rows, error} = await sb.from('sessions')
+    .select('*,session_sets(*)')
+    .eq('user_id',USER.id)
+    .order('date',{ascending:false})
+    .limit(200);
+  if(error) throw error;
+  sessions = (rows||[]).map(s=>{
+    try {
+      return {
+        id:s.id, date:s.date||today(), dayType:s.day_type||'',
+        totalVolume:s.total_volume||0, duration:s.duration_seconds||0,
+        exercises: groupSets(s.session_sets||[])
+      };
+    } catch(e){ console.warn('session parse:',e); return null; }
+  }).filter(Boolean);
 }
 
-function groupSets(sets){
+function groupSets(rawSets){
   const map={};
-  sets.forEach(s=>{
-    if(!map[s.exercise_name]) map[s.exercise_name]={name:s.exercise_name,muscle:s.muscle_group,sets:[]};
-    map[s.exercise_name].sets[s.set_index]={weight:s.weight,reps:s.reps,done:true,is_pr:s.is_pr};
+  (rawSets||[]).forEach(s=>{
+    try {
+      if(!s||!s.exercise_name) return;
+      if(!map[s.exercise_name]) map[s.exercise_name]={name:s.exercise_name, muscle:s.muscle_group||'', sets:[]};
+      map[s.exercise_name].sets[s.set_index||0]={
+        weight:parseFloat(s.weight)||0, reps:parseInt(s.reps)||0,
+        done:true, is_pr:s.is_pr||false
+      };
+    } catch(e){}
   });
-  return Object.values(map);
+  return Object.values(map).map(ex=>({
+    ...ex,
+    sets:(ex.sets||[]).map(s=>s||{weight:0,reps:0,done:false,is_pr:false})
+  }));
 }
 
 function buildPRs(){
   prs={};
   [...sessions].reverse().forEach(s=>{
-    s.exercises.forEach(ex=>{
-      ex.sets.forEach(set=>{
+    (s.exercises||[]).forEach(ex=>{
+      (ex.sets||[]).forEach(set=>{
+        if(!set) return;
         const v=est1RM(set.weight,set.reps);
-        if(!prs[ex.name]||v>prs[ex.name].est1rm)
+        if(v>0 && (!prs[ex.name]||v>prs[ex.name].est1rm))
           prs[ex.name]={weight:set.weight,reps:set.reps,date:s.date,est1rm:v};
       });
     });
   });
+}
+
+// ─────────────────────────────────────────────
+// RESET SÉANCE DU JOUR
+// ─────────────────────────────────────────────
+async function resetTodaySession(){
+  if(!confirm('Supprimer définitivement la séance d\'aujourd\'hui ?')) return;
+  const todaySess = sessions.filter(s=>s.date===today());
+  for(const s of todaySess){
+    await sb.from('session_sets').delete().eq('session_id',s.id);
+    await sb.from('sessions').delete().eq('id',s.id);
+  }
+  await loadSessions();
+  buildPRs();
+  renderHome();
 }
 
 function getLastPerf(name){
@@ -596,6 +635,18 @@ function renderHome(){
       <div class="today-card-arrow">▶</div></div>`;
   }
 
+  // Reset today button
+  const rtb=document.getElementById('reset-today-block');
+  if(rtb){
+    const hasTodaySess=sessions.some(s=>s.date===today());
+    rtb.innerHTML=hasTodaySess
+      ?`<div style="margin:0 16px 12px;text-align:center">
+          <button onclick="resetTodaySession()" style="background:none;border:1px solid var(--red);color:var(--red);font-family:var(--B);font-size:12px;padding:8px 16px;border-radius:8px;cursor:pointer">
+            🔄 Reprendre / réinitialiser la séance d'aujourd'hui
+          </button></div>`
+      :'';
+  }
+
   // PRs
   const pl=document.getElementById('pr-list');
   const entries=Object.entries(prs).sort((a,b)=>b[1].date.localeCompare(a[1].date)).slice(0,6);
@@ -622,6 +673,17 @@ function getWeekNum(d){
 function renderProgramme(){
   const tabs=document.getElementById('day-tabs');
   tabs.innerHTML=DAY_NAMES.map((d,i)=>`<div class="dtab ${i===activeDay?'active':''}" onclick="setDay(${i})">${d} — ${programme.days[i].type}</div>`).join('');
+  // Copy button only if current week is empty
+  const weekIsEmpty=programme.days.every(d=>d.exercises.length===0);
+  const cww=document.getElementById('copy-week-wrap');
+  if(cww){
+    cww.innerHTML=weekIsEmpty
+      ?`<button class="copy-week-btn" onclick="copyLastWeek()">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>
+          Copier le programme de la semaine précédente
+        </button>`
+      :'';
+  }
   renderDayContent();
 }
 
@@ -705,6 +767,7 @@ async function copyLastWeek(){
     };
   });
   renderProgramme();
+  const cww2=document.getElementById('copy-week-wrap'); if(cww2) cww2.innerHTML='';
   alert('Programme copié ! N\'oublie pas de sauvegarder.');
 }
 
@@ -1098,32 +1161,79 @@ function renderHist(){
 }
 
 // ─────────────────────────────────────────────
-// BOOT
+// RESET SÉANCE DU JOUR
 // ─────────────────────────────────────────────
+async function resetTodaySession(){
+  if(!confirm('Supprimer définitivement la séance d\'aujourd\'hui ?')) return;
+  const todaySessions = sessions.filter(s => s.date === today());
+  for(const s of todaySessions){
+    await sb.from('session_sets').delete().eq('session_id', s.id);
+    await sb.from('sessions').delete().eq('id', s.id);
+  }
+  await loadSessions();
+  buildPRs();
+  renderHome();
+}
+
+// ─────────────────────────────────────────────
+// BOOT — anti-deadlock
+// ─────────────────────────────────────────────
+function showApp(){
+  document.getElementById('loading').style.display='none';
+  document.getElementById('auth-screen').style.display='none';
+  document.getElementById('app').style.display='flex';
+  renderHome();
+  renderProgramme();
+}
+
+function showAuth(){
+  document.getElementById('loading').style.display='none';
+  document.getElementById('app').style.display='none';
+  document.getElementById('auth-screen').style.display='flex';
+}
+
+function showError(msg){
+  document.getElementById('loading').innerHTML=`
+    <div class="logo" style="font-size:48px">FORGE</div>
+    <div style="color:var(--red);font-size:13px;text-align:center;max-width:280px;line-height:1.5">${msg}</div>
+    <button onclick="location.reload()" style="margin-top:20px;background:var(--acc);border:none;color:#000;font-family:var(--F);font-size:18px;padding:12px 32px;border-radius:8px;cursor:pointer">RÉESSAYER</button>`;
+}
+
 (async()=>{
-  // Auth state listener
-  sb.auth.onAuthStateChange(async(event,session)=>{
+  // Timeout de sécurité — si rien ne se passe en 10s, affiche un bouton réessayer
+  const safetyTimer = setTimeout(()=>{
+    if(document.getElementById('loading').style.display !== 'none'){
+      showError('Chargement trop long.<br>Vérifie ta connexion internet.');
+    }
+  }, 10000);
+
+  sb.auth.onAuthStateChange(async(event, session)=>{
+    clearTimeout(safetyTimer);
     if(session?.user){
-      USER=session.user;
+      USER = session.user;
       document.getElementById('auth-screen').style.display='none';
       document.getElementById('loading').style.display='flex';
-      await loadAll();
-      document.getElementById('loading').style.display='none';
-      document.getElementById('app').style.display='flex';
-      renderHome();
-      renderProgramme();
+      try {
+        await loadAll();
+        showApp();
+      } catch(e) {
+        console.error('loadAll error:', e);
+        // Affiche l'app quand même avec données vides — jamais bloqué
+        showApp();
+      }
     } else {
-      USER=null;
-      document.getElementById('loading').style.display='none';
-      document.getElementById('auth-screen').style.display='flex';
-      document.getElementById('app').style.display='none';
+      USER = null;
+      showAuth();
     }
   });
-  // Get initial session
-  const {data:{session}}=await sb.auth.getSession();
-  if(!session){
-    document.getElementById('loading').style.display='none';
-    document.getElementById('auth-screen').style.display='flex';
+
+  try {
+    const {data:{session}, error} = await sb.auth.getSession();
+    if(error) throw error;
+    if(!session){ clearTimeout(safetyTimer); showAuth(); }
+  } catch(e) {
+    clearTimeout(safetyTimer);
+    showError('Impossible de joindre Supabase.<br>Vérifie ta connexion.');
   }
 })();
 
