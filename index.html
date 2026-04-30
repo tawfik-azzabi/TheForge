@@ -3,6 +3,10 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="FORGE">
+<meta name="mobile-web-app-capable" content="yes">
 <title>FORGE</title>
 <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=DM+Sans:wght@300;400;500;600&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet">
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
@@ -392,9 +396,37 @@ input[type=number]::-webkit-outer-spin-button,input[type=number]::-webkit-inner-
 // SUPABASE
 // ─────────────────────────────────────────────
 const { createClient } = supabase;
+
+// Safari ITP fix: custom storage that tries localStorage, falls back to sessionStorage
+const safariStorage = {
+  getItem: (key) => {
+    try { return localStorage.getItem(key); } catch(e) {
+      try { return sessionStorage.getItem(key); } catch(e2) { return null; }
+    }
+  },
+  setItem: (key, value) => {
+    try { localStorage.setItem(key, value); } catch(e) {
+      try { sessionStorage.setItem(key, value); } catch(e2) {}
+    }
+  },
+  removeItem: (key) => {
+    try { localStorage.removeItem(key); } catch(e) {
+      try { sessionStorage.removeItem(key); } catch(e2) {}
+    }
+  }
+};
+
 const sb = createClient(
   'https://oftwudletwnxxfuyruxm.supabase.co',
-  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9mdHd1ZGxldHdueHhmdXlydXhtIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc1MTE0OTAsImV4cCI6MjA5MzA4NzQ5MH0.bLKhwIgFwsWUwLSPH5YFHnJ-b1HPfZUYLFcrOZW2KW8'
+  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9mdHd1ZGxldHdueHhmdXlydXhtIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc1MTE0OTAsImV4cCI6MjA5MzA4NzQ5MH0.bLKhwIgFwsWUwLSPH5YFHnJ-b1HPfZUYLFcrOZW2KW8',
+  {
+    auth: {
+      storage: safariStorage,
+      persistSession: true,
+      autoRefreshToken: true,
+      detectSessionInUrl: false
+    }
+  }
 );
 
 // ─────────────────────────────────────────────
@@ -1182,8 +1214,8 @@ function showApp(){
   document.getElementById('loading').style.display='none';
   document.getElementById('auth-screen').style.display='none';
   document.getElementById('app').style.display='flex';
-  renderHome();
-  renderProgramme();
+  try { renderHome(); } catch(e){ console.warn('renderHome:',e); }
+  try { renderProgramme(); } catch(e){ console.warn('renderProgramme:',e); }
 }
 
 function showAuth(){
@@ -1195,46 +1227,52 @@ function showAuth(){
 function showError(msg){
   document.getElementById('loading').innerHTML=`
     <div class="logo" style="font-size:48px">FORGE</div>
-    <div style="color:var(--red);font-size:13px;text-align:center;max-width:280px;line-height:1.5">${msg}</div>
+    <div style="color:var(--red);font-size:13px;text-align:center;max-width:280px;line-height:1.5;margin:0 20px">${msg}</div>
     <button onclick="location.reload()" style="margin-top:20px;background:var(--acc);border:none;color:#000;font-family:var(--F);font-size:18px;padding:12px 32px;border-radius:8px;cursor:pointer">RÉESSAYER</button>`;
 }
 
+// Safari-proof boot: use getSession only, no onAuthStateChange at startup
 (async()=>{
-  // Timeout de sécurité — si rien ne se passe en 10s, affiche un bouton réessayer
   const safetyTimer = setTimeout(()=>{
-    if(document.getElementById('loading').style.display !== 'none'){
-      showError('Chargement trop long.<br>Vérifie ta connexion internet.');
-    }
-  }, 10000);
+    showError('Chargement trop long.<br>Vérifie ta connexion.');
+  }, 12000);
 
-  sb.auth.onAuthStateChange(async(event, session)=>{
-    clearTimeout(safetyTimer);
-    if(session?.user){
-      USER = session.user;
-      document.getElementById('auth-screen').style.display='none';
-      document.getElementById('loading').style.display='flex';
-      try {
-        await loadAll();
-        showApp();
-      } catch(e) {
-        console.error('loadAll error:', e);
-        // Affiche l'app quand même avec données vides — jamais bloqué
-        showApp();
-      }
+  try {
+    // Step 1: get current session (works reliably on Safari)
+    const {data, error} = await sb.auth.getSession();
+
+    if(error) throw error;
+
+    if(data?.session?.user){
+      // Already logged in
+      clearTimeout(safetyTimer);
+      USER = data.session.user;
+      try { await loadAll(); } catch(e){ console.warn('loadAll:',e); }
+      showApp();
     } else {
+      // Not logged in — show auth
+      clearTimeout(safetyTimer);
+      showAuth();
+    }
+  } catch(e){
+    clearTimeout(safetyTimer);
+    console.error('Boot error:',e);
+    showError('Erreur de connexion.<br>' + (e.message||'Vérifie ta connexion.'));
+  }
+
+  // Listen for subsequent auth changes (login / logout) — after initial boot
+  sb.auth.onAuthStateChange(async(event, session)=>{
+    console.log('Auth event:', event);
+    if(event === 'SIGNED_IN' && session?.user && !USER){
+      USER = session.user;
+      try { await loadAll(); } catch(e){ console.warn('loadAll:',e); }
+      showApp();
+    } else if(event === 'SIGNED_OUT'){
       USER = null;
+      sessions = []; prs = {};
       showAuth();
     }
   });
-
-  try {
-    const {data:{session}, error} = await sb.auth.getSession();
-    if(error) throw error;
-    if(!session){ clearTimeout(safetyTimer); showAuth(); }
-  } catch(e) {
-    clearTimeout(safetyTimer);
-    showError('Impossible de joindre Supabase.<br>Vérifie ta connexion.');
-  }
 })();
 
 window.addEventListener('resize',()=>{
